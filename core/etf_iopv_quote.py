@@ -490,7 +490,8 @@ class ETFMarketBoard:
             pass
 
     def build(self, market=None, fund_type=None, limit=None, min_share=None,
-              with_official=True, force_live=False, codes=None):
+              with_official=True, force_live=False, codes=None,
+              skip_bond_est=False):
         """组装一轮看板快照。
 
         返回 `{'ts', 'market', 'rows', 'stats', 'errors'}`。
@@ -499,6 +500,8 @@ class ETFMarketBoard:
         `market`：'A'/'E'/'L'/'B'/'C'（见 `pool`）。
         `fund_type`：'ETF'/'LOF'（前端「显示ETF/显示LOF」复选框）。
         `force_live=True` 跳过盘后冻结（仅供开发自测 / 调试，生产调用不要传）。
+        `skip_bond_est=True`：债券行不走 `estimate_bond_nav`（16 只串行网络请求可达
+            3~4 分钟），先出行情/净值；实时估值由 `/api/bond/valuation` 异步补。
         """
         profs = self.pool(market, fund_type, limit, min_share, codes=codes)
         if not profs:
@@ -772,6 +775,19 @@ class ETFMarketBoard:
                     row["err"] = "实时估值待接入（已收录，估值算法后续补充）"
                     row["idx_chg"] = None
                     row["bond_method"] = "pending"
+                elif vm == "bond" and skip_bond_est:
+                    # 🔴 2026-11-28：债券标签首屏快通道 —— 只出行情/净值/代码名称，
+                    #   不跑 estimate_bond_nav（16 只串行网络请求 3~4 分钟，页面白屏）；
+                    #   实时估值/静态估值由前端异步调 /api/bond/valuation 分批回填。
+                    est = None
+                    row["iopv"] = None
+                    row["iopv_prem"] = None
+                    row["idx_chg"] = None
+                    row["bond_method"] = "deferred"
+                    row["err"] = "实时估值补充中"
+                    stat["lof_missing"] = stat.get("lof_missing", 0) + 1
+                    rows.append(row)
+                    continue
                 elif vm == "bond":
                     # 🔴 债券 ETF 日内估值（移植 arbTest BondETFValuation，东哥 09-18 授权）：
                     #   511880 日均增长法 / 511360 独立方法 PCF逐券篮子
@@ -1136,6 +1152,74 @@ def main():
         print("=== 未出数（已知缺源 / 报价冻结）%d 只 ===" % len(nod))
         for x in nod[:15]:
             print("  %s  %s" % (x["code"], x["err"]))
+
+
+def bond_rt_patch(code, idx_provider=None):
+    """债券 ETF 实时估值补丁（异步接口用，口径与 build 债券分支一致）。
+
+    返回可直接合并进看板 row 的 dict；不含 price/nav 等行情字段，
+    由前端用首屏快照里的值自行计算溢价（避免后端重复取行情）。
+    `bond_method='deferred'` 表示仍在后台计算，前端需继续轮询。
+    """
+    empty = {"code": code, "iopv": None, "bond_method": "deferred",
+             "idx_chg": None, "index_nm": None, "note": "实时估值计算中",
+             "allow_nav_fallback": True}
+    try:
+        _tz = idx_provider.get_change("000012") if idx_provider else None
+        _tz_pct = _tz["pct"] if _tz else None
+        _b = estimate_bond_nav(code, _tz_pct, None)
+        _bm = str(_b.get("method") or "")
+        # 仅 511520 退化为旧 coupon+ 口径时才补拉期货（与 build 同口径）
+        if _bm.startswith("coupon+"):
+            _tf = get_treasury_futures_quote()
+            if _tf and _tf[0] is not None:
+                _b = estimate_bond_nav(code, _tz_pct, _tf[0])
+        _aid = str(_b.get("algo_id") or "")
+        _no_fallback = (_aid.startswith("cash_bond_etf")
+                        or _aid.startswith("cb_etf_"))
+        out = {
+            "code": code,
+            "iopv": _b.get("est"),
+            "bond_method": _b.get("method"),
+            "idx_chg": _b.get("idx_chg"),
+            "index_nm": _b.get("index_nm"),
+            "note": _b.get("note"),
+            "algo_id": _aid,
+            "algo_name": _b.get("algo_name"),
+            # 现金债/可转债取数失败时必须留空，不能用昨净值冒充（与 build 同口径）
+            "allow_nav_fallback": not _no_fallback,
+        }
+        if _b.get("latest_nav") is not None:
+            out["latest_nav"] = _b["latest_nav"]
+            out["nav_date"] = _b.get("nav_date")
+        if code == "511360" and _tz:
+            out["idx_price"] = _tz.get("price")
+        elif code == "511520":
+            _apx = _b.get("idx_price")
+            out["idx_price"] = _apx if _apx is not None else "失败"
+        # 🔴 2026-11-29：T-1 静态估值随异步批次一起回填。债券标签首屏走快通道
+        #   (fast=1) 跳过同步估值，static_val 恒为 null；而历史弹窗/溢价列都要它。
+        #   静态估值 = 最新一日历史回算（latest_static_bond），复用本进程已热的
+        #   指数缓存，实测增量仅 0.3~2.2s，放在这里不影响首屏秒开。
+        try:
+            _bst = latest_static_bond(code, db=DB_PATH)
+            if _bst and _bst.get("static_val") is not None:
+                out["static_val"] = _bst["static_val"]
+                # static_prem 依赖行情价，此处无上下文，由前端用首屏 price 自行计算
+        except Exception:
+            pass
+        # 🔴 2026-11-29：净值涨幅(nav_chg_pct)同属快通道跳过的「静态估值四列」，
+        #   纯本地 DB 计算（4 只 0.08s），一并异步回填。
+        try:
+            _ncp = _sv.nav_change_pct(code, DB_PATH)
+            if _ncp is not None:
+                out["nav_chg_pct"] = _ncp
+        except Exception:
+            pass
+        return out
+    except Exception as e:
+        empty["note"] = "实时估值计算异常：%s" % e
+        return empty
 
 
 def _f(v, n=4):

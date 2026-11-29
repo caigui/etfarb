@@ -15,12 +15,14 @@ ETFarb 独立版 - 完整后端服务
 
 from __future__ import print_function
 
+import errno
 import json
 import os
 import sys
 import time
 import sqlite3
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timedelta
 from http.server import HTTPServer, ThreadingHTTPServer, SimpleHTTPRequestHandler
 import urllib.request
@@ -1129,6 +1131,27 @@ def _build_iopv_etf_row(code):
 
 # ============ 后端服务 ============
 
+def _client_disconnected(exc):
+    """客户端提前断连：浏览器刷新/关标签页、本地网络软件切断连接。"""
+    if isinstance(exc, (BrokenPipeError, ConnectionAbortedError, ConnectionResetError)):
+        return True
+    if isinstance(exc, OSError):
+        # Windows 10053/10054/10058：连接被本机软件中止 / 对方强制关闭 / 连接已中止
+        if getattr(exc, "winerror", None) in (10053, 10054, 10058):
+            return True
+        return exc.errno in (errno.EPIPE, errno.ECONNRESET, errno.ECONNABORTED)
+    return False
+
+
+class QuietThreadingHTTPServer(ThreadingHTTPServer):
+    """客户端断连属于正常现象（前端 3s/30s 轮询，切页即会中断在途请求），
+    不再为其打印整段 traceback；其他服务端异常仍按默认行为留痕。"""
+    def handle_error(self, request, client_address):
+        if _client_disconnected(sys.exc_info()[1]):
+            return
+        super().handle_error(request, client_address)
+
+
 class Handler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         SimpleHTTPRequestHandler.__init__(self, *args, directory=WEB_DIR, **kwargs)
@@ -1142,6 +1165,8 @@ class Handler(SimpleHTTPRequestHandler):
             self._send_snapshot()
         elif p == "/api/etf_market" or p.startswith("/api/etf_market?"):
             self._send_etf_market()
+        elif p == "/api/bond/valuation" or p.startswith("/api/bond/valuation?"):
+            self._send_bond_valuation()
         elif p.startswith("/api/history/"):
             self._send_history()
         elif p == "/api/gpcsp":
@@ -1182,12 +1207,17 @@ class Handler(SimpleHTTPRequestHandler):
             self._json(400, {"error": "type 只能是 ETF 或 LOF"})
             return
         force = (q.get("force", ["0"])[0] or "0") == "1"
+        # 🔴 2026-11-28：fast=1 = 债券/现金管理首屏快通道。build 跳过 estimate_bond_nav
+        # （16 只串行网络请求 3~4 分钟），页面先出表格；估值由 /api/bond/valuation 异步补。
+        fast = (q.get("fast", ["0"])[0] or "0") == "1"
         # 自选合并：前端把 localStorage 自选 code 列表用 codes= 传过来，
         # 与 market=WATCH 并集返回（关注池 ∪ 自选）。cache_key 必须含 codes，
         # 否则不同浏览器的自选会互相命中缓存。
         _raw_codes = (q.get("codes", [""])[0] or "").strip()
         codes = [c for c in _raw_codes.split(",") if c] if _raw_codes else None
-        cache_key = market + (":" + fund_type if fund_type else "") + (":" + _raw_codes if _raw_codes else "")
+        cache_key = (market + (":" + fund_type if fund_type else "")
+                     + (":" + _raw_codes if _raw_codes else "")
+                     + (":fast" if fast else ""))
         now = time.time()
         hit = Handler._MARKET_CACHE.get(cache_key)
         if hit and not force and (now - hit[0]) < 30:
@@ -1204,7 +1234,8 @@ class Handler(SimpleHTTPRequestHandler):
                     try:
                         import etf_iopv_quote as eiq2
                         payload2 = eiq2.ETFMarketBoard(DB_PATH).build(
-                            market=market, fund_type=fund_type or None, codes=codes)
+                            market=market, fund_type=fund_type or None, codes=codes,
+                            skip_bond_est=fast)
                         Handler._MARKET_CACHE[cache_key] = (time.time(), payload2)
                     except Exception:
                         pass
@@ -1217,13 +1248,65 @@ class Handler(SimpleHTTPRequestHandler):
             import etf_iopv_quote as eiq
             payload = eiq.ETFMarketBoard(DB_PATH).build(market=market,
                                                         fund_type=fund_type or None,
-                                                        codes=codes)
+                                                        codes=codes,
+                                                        skip_bond_est=fast)
         except Exception as e:
             _logf("etf_market 装配失败 %s:%s: %s" % (market, fund_type, e))
             self._json(500, {"error": str(e)})
             return
         Handler._MARKET_CACHE[cache_key] = (time.time(), payload)
         self._json(200, payload)
+
+    # ---- 债券 ETF 实时估值异步补充（2026-11-28）----
+    #   GET /api/bond/valuation?codes=511880,511220[&force=1]
+    #   首屏 /api/etf_market?market=B&fast=1 秒级返回行情/净值，本接口分批补估值。
+    #   每只估值含网络请求（东财净值/中证指数/ peers 询价），最多 4 并发，结果缓存 60s。
+    _BOND_RT_CACHE = {}      # code -> (ts, patch)
+    _BOND_RT_TTL = 60
+
+    def _send_bond_valuation(self):
+        from urllib.parse import urlparse, parse_qs
+        q = parse_qs(urlparse(self.path).query)
+        raw = (q.get("codes", [""])[0] or "").strip()
+        codes = [c.strip() for c in raw.split(",")
+                 if c.strip().isdigit() and len(c.strip()) == 6]
+        if not codes:
+            self._json(400, {"error": "缺 codes（6 位基金代码，逗号分隔）"})
+            return
+        force = (q.get("force", ["0"])[0] or "0") == "1"
+        now = time.time()
+        need, cached = [], {}
+        for c in codes:
+            hit = Handler._BOND_RT_CACHE.get(c)
+            if hit and not force and (now - hit[0]) < Handler._BOND_RT_TTL:
+                cached[c] = hit[1]
+            else:
+                need.append(c)
+        if need:
+            try:
+                import etf_iopv_quote as eiq
+                provider = eiq.IndexQuoteProvider()   # 国债指数 000012 通道
+                with ThreadPoolExecutor(max_workers=4) as ex:
+                    futs = {ex.submit(eiq.bond_rt_patch, c, provider): c for c in need}
+                    for f in as_completed(futs):
+                        c = futs[f]
+                        try:
+                            patch = f.result()
+                        except Exception as e:
+                            patch = {"code": c, "iopv": None, "bond_method": "deferred",
+                                     "note": "估值异常：%s" % e,
+                                     "allow_nav_fallback": True}
+                        Handler._BOND_RT_CACHE[c] = (time.time(), patch)
+                        cached[c] = patch
+            except Exception as e:
+                _logf("bond valuation 装配失败: %s" % e)
+                for c in need:
+                    cached.setdefault(c, {"code": c, "iopv": None,
+                                          "bond_method": "deferred",
+                                          "note": str(e),
+                                          "allow_nav_fallback": True})
+        self._json(200, {"patches": cached,
+                         "ts": datetime.now().strftime("%Y-%m-%d %H:%M:%S")})
 
     # ---- 看板缓存预热（ARM 跨境网络慢，冷加载 ~47s；后台持续刷新保热）----
     # 配合上面 handler 的 stale-while-revalidate，访客永远能秒回（最多略旧），不再白屏。
@@ -1241,6 +1324,10 @@ class Handler(SimpleHTTPRequestHandler):
             m, ft = order[i % len(order)]
             i += 1
             key = m + (":" + ft if ft else "")
+            # 2026-11-28：债券/现金管理预热也走快通道（与前端 fast=1 同 cache_key），
+            # 后台不再跑 3~4 分钟的同步估值；估值由 /api/bond/valuation 独立缓存。
+            if m in ("B", "C"):
+                key += ":fast"
             # 🔴 2026-10-08：跳过**前台正在后台重建（SWR）的同一 key**。否则预热线程与
             #   SWR 线程会并发装配同一个市场（A 一次 130~200s，叠起来就是双倍请求风暴；
             #   且撞上腾讯偶发抖动就会整列 price=None，见 core/etf_iopv_quote._qt_batch 事故回放）。
@@ -1249,7 +1336,8 @@ class Handler(SimpleHTTPRequestHandler):
                 continue
             t0 = time.time()
             try:
-                payload = eiq.ETFMarketBoard(DB_PATH).build(market=m, fund_type=ft)
+                payload = eiq.ETFMarketBoard(DB_PATH).build(
+                    market=m, fund_type=ft, skip_bond_est=(m in ("B", "C")))
                 cls._MARKET_CACHE[key] = (time.time(), payload)
             except Exception as e:
                 _logf("etf_market 预热失败 %s:%s: %s" % (m, ft, e))
@@ -2164,7 +2252,7 @@ def main():
         _probe.close()
 
     try:
-        server = ThreadingHTTPServer((bind_host, port), Handler)
+        server = QuietThreadingHTTPServer((bind_host, port), Handler)
         _logf("HTTP 服务已监听 %s:%d" % (bind_host, port))
         server.serve_forever()
     except KeyboardInterrupt:

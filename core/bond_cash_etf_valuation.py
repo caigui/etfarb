@@ -328,6 +328,36 @@ def csi_pct_on(idx_code, day):
     return None, None
 
 
+def _csi_long_cache_path(idx_code, segments, span):
+    """长历史指数日线的磁盘缓存路径（与单段 fetch 的落盘分开，避免互相覆盖）。"""
+    return os.path.join(DATA_DIR, "csi_long_%s_%ds%dd.json"
+                        % (idx_code, int(segments), int(span)))
+
+
+def _load_csi_long_disk(idx_code, segments, span, fresh_only=True):
+    """读长历史磁盘缓存。fresh_only=True 只接受当天写入的；联网失败回退时放宽。"""
+    fp = _csi_long_cache_path(idx_code, segments, span)
+    try:
+        if fresh_only and date.fromtimestamp(os.path.getmtime(fp)) != date.today():
+            return {}
+        with open(fp, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) and d else {}
+    except Exception:
+        return {}
+
+
+def _save_csi_long_disk(idx_code, segments, span, out):
+    """长历史指数日线落盘（失败不影响主流程）。"""
+    try:
+        os.makedirs(DATA_DIR, exist_ok=True)
+        with open(_csi_long_cache_path(idx_code, segments, span), "w",
+                  encoding="utf-8") as f:
+            json.dump(out, f, ensure_ascii=False)
+    except Exception as e:
+        logger.debug("[cash_etf] %s 长指数缓存落盘失败: %s", idx_code, e)
+
+
 def csi_series_long(idx_code, segments=4, span=CSI_MAX_SPAN, force=False):
     """分段把 perf 接口拼成**长历史**日线（每段 ≤45 天，向前回溯）。
 
@@ -343,6 +373,13 @@ def csi_series_long(idx_code, segments=4, span=CSI_MAX_SPAN, force=False):
         hit = _idx_series_cache.get(key)
         if hit and now - hit[0] < CSI_TTL:
             return hit[1]
+        # 🔴 2026-11-28：磁盘缓存。服务重启/多进程隔离后内存缓存丢失，
+        #    原先每次点「估值历史」都要联网重拉 6 段（8~16s，风控时数分钟），
+        #    前端 fetch 超时即显示「加载失败」。当天已落盘则直接秒回。
+        disk = _load_csi_long_disk(idx_code, segments, span)
+        if disk:
+            _idx_series_cache[key] = (now, disk)
+            return disk
 
     out = {}
     today = date.today()
@@ -352,9 +389,11 @@ def csi_series_long(idx_code, segments=4, span=CSI_MAX_SPAN, force=False):
         url = _CSI_PERF_URL % (idx_code, start.strftime("%Y%m%d"),
                                end.strftime("%Y%m%d"))
         got = 0
-        for attempt in range(3):
+        # 风控/限流时不再 3×20s 死等：2 次 ×8s 即放弃本段，
+        # 已取到的段 + 磁盘旧缓存已足够覆盖历史页。
+        for attempt in range(2):
             try:
-                r = bpv._req("get", url, timeout=20,
+                r = bpv._req("get", url, timeout=8,
                              headers={"User-Agent": bpv._UA, "Referer": _CSI_REF})
                 body = getattr(r, "text", None)
                 if body is None:
@@ -374,12 +413,22 @@ def csi_series_long(idx_code, segments=4, span=CSI_MAX_SPAN, force=False):
                     break
             except Exception as e:
                 logger.debug("[cash_etf] %s 长历史段%d失败: %s", idx_code, k, e)
-            time.sleep(1.2 * (attempt + 1))
+            if attempt == 0:
+                time.sleep(1.2)
+        if not got:
+            # 本段彻底失败：大概率整站风控，停止后续段避免级联等待
+            break
         time.sleep(1.2)          # 段间隔，避开中证 WAF
 
     if out:
         _idx_series_cache[key] = (now, out)
-    return out
+        _save_csi_long_disk(idx_code, segments, span, out)
+        return out
+    # 联网全失败 → 回退旧磁盘缓存（哪怕不是当天），历史页仍可看
+    disk = _load_csi_long_disk(idx_code, segments, span, fresh_only=False)
+    if disk:
+        _idx_series_cache[key] = (now, disk)
+    return disk
 
 
 def csi_latest(idx_code):

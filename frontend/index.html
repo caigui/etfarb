@@ -593,6 +593,8 @@ function hpc(v) {                       // 涨红跌绿（对齐 arbTest priceCo
 // 债券实时/静态估值口径说明（2026-11-14：511360 换成独立 PCF 逐券法；
 //   511520 改为「纯计算」——不冻结官方净值、不做残差拟合）
 function bondStaticTip(r) {
+  if (r.bond_method === 'deferred')
+    return r.code + '【实时估值补充中】：行情/净值等基础数据已先展示，估值在后台分批计算，完成后本行自动刷新。';
   if (r.bond_method === 'pending')
     return r.code + '【已收录·实时估值待接入】：该标的已加入现金管理模块，但估值算法尚未接入，本行「实时估值/溢价」留空。';
   // 2026-11-17 晚：9 只现金管理「交易所信用债 ETF」——中证指数日涨跌锚定。
@@ -651,9 +653,9 @@ function bondStaticTip(r) {
     return '511360【方法二·PCF逐券篮子，独立估值方法】：海富通官网 PCF「替代金额/(数量×10)」= 每只成份券全价（含应计）；逐券 ΔP = −修正久期 × Δy（成交bp中位数×0.9），叠加逐券票息；按三季报经济结构折算：债券82.80%（吃价格效应+票息）+ 买入返售17.16%（FR007生息、不吃价格效应）+ 其他0.04%。篮子恒等式校验 (Σ替代金额+预估现金)/最小申赎单位 = 官方净值。按模型计算，不做拟合。';
   if (r.code === '511090' || r.code === '511130' || r.code === '511220' ||
       String(r.bond_method || '').indexOf('sse_pcf') >= 0)
-    return '511090/511130/511220【上交所PCF逐券估值·纯计算】：上交所申赎清单公告只给数量不给替代金额（TradingDay=T 公告用 T-1 官方净值作锚点），逐券价格由货币网现券成交补齐。30年国债ETF：成份券（25/26超长特别国债）名称映射取 Δy×组合修正久期，成交稀疏时用 30年国债期货TL 涨跌兜底；城投债ETF：成份为交易所券（无免费逐券行情），用银行间城投/中票 Δy 中位数×期限作同向代理 + 组合票息。行情不新于净值日时显示锚点净值（无新增行情不重复叠加），不拟合。回测 2026-11-13：511220 误差 +0.4bp。';
+    return '511090/511130/511220【上交所PCF逐券估值·纯计算】：上交所申赎清单公告只给数量不给替代金额（TradingDay=T 公告用 T-1 官方净值作锚点），逐券价格由货币网现券成交补齐。30年国债ETF：成份券（25/26超长特别国债）名称映射取 Δy×组合修正久期，成交稀疏时用 30年国债期货TL 涨跌兜底；城投债ETF：成份为交易所券（无免费逐券行情），用银行间城投/中票 Δy 中位数×期限作同向代理 + 组合票息。行情不新于净值日时显示锚点净值（无新增行情不重复叠加），不拟合。回测 2026-11-13：511220 误差 +0.4bp。历史页 2026-11-28 修正：511220 原纯票息口径漏掉信用利差波动（11-27 误差 +14.37bp），改按中证950245财富指数日涨跌×0.65 折算（90/182/217 样本回归 beta 0.654/0.638/0.641，非持仓比例；财富指数已含票息故不叠 carry），中位误差 0.53bp、最大 6.93bp；511090/511130 同日改按基准指数日涨跌×beta 1.0（财富指数含票息不叠 carry）；2026-11-29 更正 511130 官方基准为上证30年期国债指数 950175（此前误用中证931080，两指数日涨跌实测逐日相同故误差不变），511090 仍用中证931080；相关 0.99/0.96，中位误差 5.5→2.23bp / 7.2→4.24bp（原 TL 期货代理口径方向会与净值相反，11-27 单日误差 +22bp）；实时 PCF 路径三只均不变。';
   if (r.code === '511520' || String(r.bond_method || '').indexOf('pcf') === 0)
-    return '511520【PCF逐券法·纯计算，不做拟合】：以富国官网 PCF 清单为准，「替代金额」= 每只成份券全价（含应计）。逐券价格优先级：① 当日有成交 → 用 PCF 全价 + 货币网真实成交净价的跨日变动（零推算）；② 当日无成交额 → 用国开10Y活跃利率债的 Δy × 该券修正久期（平行移动假设）推算。逐券反推票息计 carry；债券99.52% + 一日逆回购0.48%（GC001实时利率），以最新官方净值为锚。盘后/周末无新增行情时价格效应归零，仍按逐券票息+逆回购计息算出估值，不直接显示官方净值、不做校准拟合。';
+    return '511520【PCF逐券法·纯计算，不做拟合】：以富国官网 PCF 清单为准，「替代金额」= 每只成份券全价（含应计）。逐券价格优先级：① 当日有成交 → 用 PCF 全价 + 货币网真实成交净价的跨日变动（零推算）；② 当日无成交额 → 用国开10Y活跃利率债的 Δy × 该券修正久期（平行移动假设）推算。逐券反推票息计 carry；债券99.52% + 一日逆回购0.48%（GC001实时利率），以最新官方净值为锚。盘后/周末无新增行情时价格效应归零，仍按逐券票息+逆回购计息算出估值，不直接显示官方净值、不做校准拟合。历史页 2026-11-28 修正：无 CFETS/PCF 真实逐券的历史日原用 10Y 国债期货代理（|误差|中位 2.48bp、最大 12.06bp），改按中证931277政策性金融债10+年指数日涨跌×0.705（财富指数含票息不叠 carry），代理段中位 1.24bp、最大 8.51bp，整体80日中位 0.90bp；实时路径不变。';
   return r.bond_method ? '债券口径：前一日净值 + 票息 + 方向项。'
                        : 'nav(D-1) × (1 + 0.95 × 指数D涨幅)。';
 }
@@ -1102,10 +1104,13 @@ var COL_BASE = [
   { k: 'nav_prem', t: '净值溢价', ttl: '(现价 − 最新已公布净值) ÷ 最新已公布净值。当日净值未公布时是跨日口径：分子为实时价、分母为上一交易日净值。', f: function (v) { return '<span class="' + px(v) + '">' + pf(v) + '</span>'; } },
   // T-1 静态估值两列（2026-10-08 东哥拍板：欧美/亚洲与 国内LOF/黄金原油 表头同构，
   //   便于核对估值算法。列定义与 COL_LOF_BASE 完全同款；159687 走 LCU 桥接增强）。
-  { k: 'static_val', t: 'T-1 静态估值<br><span class="col-sub">点数字看历史</span>', cls: 'col-static-val', ttl: 'nav(D-1) × (1 + 0.95 × 指数D涨幅) —— 基金公司公布净值前对 Nav(D) 的预估（我们自算，官方发布的叫净值；159687 走 LCU 官方 NAV 桥接增强）。\n🔴 点**数据格任意位置**打开历史多天「T-1 静态估值 vs Nav」核对页；\n⚠️ 点**表头**是排序（升/降），不是看历史。', tdc: function (r) {
-      // td 级点击（整格可点）：woody 行 / 无值行不绑，避免点了没反应
+  { k: 'static_val', t: 'T-1 静态估值<br><span class="col-sub">点此看历史</span>', cls: 'col-static-val', ttl: 'nav(D-1) × (1 + 0.95 × 指数D涨幅) —— 基金公司公布净值前对 Nav(D) 的预估（我们自算，官方发布的叫净值；159687 走 LCU 官方 NAV 桥接增强）。\n🔴 点**数据格任意位置**打开历史多天「T-1 静态估值 vs Nav」核对页；\n⚠️ 点**表头**是排序（升/降），不是看历史。', tdc: function (r) {
+      // td 级点击（整格可点）：2026-11-29 修复——历史弹窗走独立接口
+      //   /api/staticval/history/<code>，与列表 static_val 是否有值无关。债券标签
+      //   快通道（fast=1）下 static_val 恒为 null（异步只补 iopv），旧条件会导致
+      //   整格不绑定 onclick、点开历史无反应。改为只要有 code 就可点；woody 行仍跳过。
       if (r.woody) return '';
-      if (r.static_val === null || r.static_val === undefined) return '';
+      if (!r.code) return '';
       return 'event.stopPropagation();showStaticVal(\'' + r.code + '\',\'' + esc(r.name || '') + '\')'; }, f: function (v, r) {
       var body = (v === null || v === undefined) ? '<span class="muted">—</span>' : nf(v);
       if (r.woody) {
@@ -1148,15 +1153,18 @@ var COL_LOF_BASE = [
   { k: 'turnover', t: '换手率', cls: 'turnover-cell', ttl: '成交量(手) ÷ 份额(万份)。与集思录/LOF套利程序同口径。', f: function (v, r) {
       var t = (r.volume_lot && r.pre_share && r.pre_share > 0) ? r.volume_lot / r.pre_share : null;
       return (t === null || isNaN(t)) ? '<span class="muted">—</span>' : pf(t); } },
-  { k: 'iopv', t: '实时估值', ttl: 'nav(D) × (1 + 0.95 × 指数实时涨幅)。仓位统一 95%（东哥 2026-09-18 拍板，arbTest unified_valuation 矩阵式单组件特例）。\n⚠️ 例外：债券三只（511880/511360/511520）不用本公式——511880=日均增长法；511360=海富通PCF逐券篮子（独立方法，债券82.80%/逆回购17.16%按FR007）；511520=富国PCF逐券法（CFETS逐券估值/曲线Δy + 逐券carry + 99.52/0.48仓位，纯计算不拟合，详见单元格悬浮提示）。', f: function (v) { return nf(v); } },
+  { k: 'iopv', t: '实时估值', ttl: 'nav(D) × (1 + 0.95 × 指数实时涨幅)。仓位统一 95%（东哥 2026-09-18 拍板，arbTest unified_valuation 矩阵式单组件特例）。\n⚠️ 例外：债券三只（511880/511360/511520）不用本公式——511880=近20日增量中位数法（周末/节假日归前一交易日）；511360=海富通PCF逐券篮子（独立方法，债券82.80%/逆回购17.16%按FR007）；511520=富国PCF逐券法（CFETS逐券估值/曲线Δy + 逐券carry + 99.52/0.48仓位，纯计算不拟合，详见单元格悬浮提示）。', f: function (v) { return nf(v); } },
   { k: 'iopv_prem', t: '实时溢价', ttl: '(现价 − 实时估值) ÷ 实时估值。\n🔴 点本列表头 = 按本列数值排序（升/降切换）；无数据的行恒排在最末。', sv: function (r) { return shownRtPremBp(r); }, f: function (v) { return (v === null || v === undefined) ? '<span class="muted">—</span>' : '<span class="' + px(v) + '">' + pf(v) + '</span>'; } },
   { k: 'nav', t: '基金净值', ttl: '最新已公布净值（腾讯 jj[5]，与集思录同口径）。', f: function (v) { return nf(v); } },
   { k: 'nav_date', t: '净值日期', ttl: '净值所属日期（腾讯 jj[8]）。', f: function (v) { return v || '—'; } },
   { k: 'nav_chg_pct', t: '净值涨幅', ttl: '最新已公布净值 ÷ 上一公布净值 − 1。', f: function (v) { return (v === null || v === undefined) ? '<span class="muted">—</span>' : '<span class="' + px(v) + '">' + pf(v) + '</span>'; } },
-  { k: 'static_val', t: 'T-1 静态估值<br><span class="col-sub">点数字看历史</span>', cls: 'col-static-val', ttl: 'nav(D-1) × (1 + 0.95 × 指数D涨幅) —— 基金公司公布净值前对 Nav(D) 的预估（我们自算，官方发布的叫净值）。\n🔴 点**数据格任意位置**打开历史多天「T-1 静态估值 vs Nav」核对页（含现金管理 4 只债券口径）；\n⚠️ 点**表头**是排序（升/降），不是看历史。', tdc: function (r) {
-      // td 级点击（整格可点）：woody 行 / 无值行不绑，避免点了没反应
+  { k: 'static_val', t: 'T-1 静态估值<br><span class="col-sub">点此看历史</span>', cls: 'col-static-val', ttl: 'nav(D-1) × (1 + 0.95 × 指数D涨幅) —— 基金公司公布净值前对 Nav(D) 的预估（我们自算，官方发布的叫净值）。\n🔴 点**数据格任意位置**打开历史多天「T-1 静态估值 vs Nav」核对页（含现金管理 4 只债券口径）；\n⚠️ 点**表头**是排序（升/降），不是看历史。', tdc: function (r) {
+      // td 级点击（整格可点）：2026-11-29 修复——历史弹窗走独立接口
+      //   /api/staticval/history/<code>，与列表 static_val 是否有值无关。债券标签
+      //   快通道（fast=1）下 static_val 恒为 null（异步只补 iopv），旧条件会导致
+      //   整格不绑定 onclick、点开历史无反应。改为只要有 code 就可点；woody 行仍跳过。
       if (r.woody) return '';
-      if (r.static_val === null || r.static_val === undefined) return '';
+      if (!r.code) return '';
       return 'event.stopPropagation();showStaticVal(\'' + r.code + '\',\'' + esc(r.name || '') + '\')'; }, f: function (v, r) {
       var body = (v === null || v === undefined) ? '<span class="muted">—</span>' : nf(v);
       if (r.woody) {
@@ -1241,19 +1249,93 @@ function syncTypeChecks() {
   document.getElementById('chkLof').checked = (mktType !== 'ETF');
 }
 
+var bondRtBusy = {};   // key -> true：同一视图的估值补充在途，避免 30s 轮询重复发起
+
 function loadMarket(mkt, force) {
   var sp = document.getElementById('mktSp');
   sp.textContent = '加载中…';
   var type = (mktType && mktType !== 'NONE') ? '&type=' + mktType : '';
   var key = mkt + '|' + (mktType || '');
-  fetch('/api/etf_market?market=' + mkt + (force ? '&force=1' : '') + type, { cache: 'no-store' })
+  // 🔴 2026-11-28：债券(B)/现金管理(C) 先取快通道（跳过同步估值，秒级返回），
+  //    页面立即渲染行情/净值，实时估值再由 fetchBondRt 分批异步补。
+  var fast = (mkt === 'B' || mkt === 'C');
+  var url = '/api/etf_market?market=' + mkt + (force ? '&force=1' : '') +
+            (fast ? '&fast=1' : '') + type;
+  fetch(url, { cache: 'no-store' })
     .then(function (r) { return r.json(); })
     .then(function (d) {
       if (d.error) { sp.textContent = '失败：' + d.error; return; }
+      // 30s 轮询覆盖时保留已补充的估值，避免实时估值列闪回「—」
+      var old = marketData[key];
+      if (old && fast && old.rows && d.rows) {
+        var oldBy = {};
+        old.rows.forEach(function (r0) { oldBy[r0.code] = r0; });
+        d.rows.forEach(function (r0) {
+          var o = oldBy[r0.code];
+          if (!o || o.bond_method === 'deferred') return;
+          ['iopv', 'iopv_prem', 'bond_method', 'idx_chg', 'index_nm', 'err',
+           'static_val', 'static_prem', 'nav', 'nav_date', 'nav_src', 'idx_price'].forEach(function (k) {
+            if (o[k] !== undefined && o[k] !== null) r0[k] = o[k];
+          });
+        });
+      }
       marketData[key] = d;
       if (currentView === 'market' && MV === mkt) renderMarket();
+      if (fast) fetchBondRt(key, mkt, force);
     })
     .catch(function (e) { sp.textContent = '连接失败：' + e.message; });
+}
+
+// 债券/现金管理：基础数据已渲染后，分批异步补实时估值（每批 4 只，到一批刷一批）
+function fetchBondRt(key, mkt, force) {
+  if (bondRtBusy[key]) return;
+  var d = marketData[key];
+  if (!d || !d.rows || !d.rows.length) return;
+  var codes = d.rows.map(function (r0) { return r0.code; }).filter(Boolean);
+  if (!codes.length) return;
+  bondRtBusy[key] = true;
+  var sp = document.getElementById('mktSp');
+  var done = 0, total = codes.length, batches = [];
+  for (var i = 0; i < codes.length; i += 4) batches.push(codes.slice(i, i + 4));
+  batches.forEach(function (batch) {
+    fetch('/api/bond/valuation?codes=' + batch.join(',') + (force ? '&force=1' : ''),
+          { cache: 'no-store' })
+      .then(function (r) { return r.json(); }, function () { return null; })
+      .then(function (j) {
+        var cur = marketData[key];
+        if (cur && cur.rows && j && j.patches) {
+          cur.rows.forEach(function (r0) {
+            var p = j.patches[r0.code];
+            if (!p || p.bond_method === 'deferred') return;
+            r0.bond_method = p.bond_method;
+            r0.iopv = p.iopv;
+            // 现金债/可转债取数失败必须留空；其余口径允许退到最新净值（与 build 一致）
+            if (r0.iopv === null && p.allow_nav_fallback &&
+                r0.nav !== null && r0.nav !== undefined) r0.iopv = r0.nav;
+            r0.iopv_prem = (r0.iopv && r0.price) ? (r0.price / r0.iopv - 1) * 100 : null;
+            r0.idx_chg = p.idx_chg;
+            if (p.index_nm) r0.index_nm = p.index_nm;
+            r0.err = p.note || null;
+            if (p.idx_price !== undefined) r0.idx_price = p.idx_price;
+            // 2026-11-29：T-1 静态估值随异步批次回填（快通道首屏为空）
+            if (p.static_val !== undefined && p.static_val !== null) {
+              r0.static_val = p.static_val;
+              r0.static_prem = (r0.price && p.static_val)
+                ? (r0.price / p.static_val - 1) * 100 : null;
+            }
+            // 2026-11-29：净值涨幅(nav_chg_pct)同属快通道跳过的字段，一并回填
+            if (p.nav_chg_pct !== undefined) r0.nav_chg_pct = p.nav_chg_pct;
+            if (p.latest_nav !== undefined) { r0.nav = p.latest_nav; r0.nav_date = p.nav_date; }
+          });
+        }
+        done += batch.length;
+        if (currentView === 'market' && MV === mkt) {
+          renderMarket();
+          sp.textContent += ' · 实时估值补充 ' + done + '/' + total;
+        }
+        if (done >= total) bondRtBusy[key] = false;
+      });
+  });
 }
 
 function renderMarket() {

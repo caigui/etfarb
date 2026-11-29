@@ -4,9 +4,11 @@
 仅服务于「现金管理」TAB 的 4 只：511880 / 511990 / 511360 / 511520。
 算法口径与 arbTest/LOF套利程序完全一致（东哥金标准），逐项照搬：
 
-  · 511880 / 511990 银华日利 / 华宝添益（货币型）：`日均增长法`
-      货币基金净值稳增，取近 20 日日均增量（每日计息，含周末/节假日），
-      从最新净值往前累加到今日。
+  · 511880 / 511990 银华日利 / 华宝添益（货币型）：`近20日增量中位数法`
+      货币基金净值稳增，取近 20 日增量的中位数（抗结算日跳变）；
+      官方净值把周末/节假日计息
+      归入前一个交易日（周五≈3天、节前最后交易日≈距下一交易日自然日数），
+      估值按该归属规则从最新净值累加到今日。
 
   · 511360 海富通短融（短久期）：`独立方法 core/bond_511360_valuation.estimate_511360_nav`
       2026-11-14 起改用「方法二 PCF 逐券篮子」：海富通官网 PCF 替代金额=成份券全价，
@@ -33,6 +35,7 @@ import json
 import logging
 import re
 import ssl
+import statistics
 import time
 import threading
 import urllib.request
@@ -113,7 +116,54 @@ BOND_ETF_META = {
 # TL_RATIO 变动时两处同步 —— 这里独立定义避免循环导入）。
 _SSE_TL_RATIO = 0.97     # 30Y 组合久期 / TL 久期 的经验比值
 _SSE_Y30 = 2.07          # 30Y 特别国债组合收益率近似（%年化）
-_SSE_Y_CREDIT = 1.90     # 城投组合收益率近似（%年化）
+_SSE_Y_CREDIT = 1.90     # 城投组合收益率近似（%年化）兜底用（指数源不可得时）
+# 2026-11-29：511220 历史口径升级 —— 主驱动改用**跟踪基准本身** H11098 上证城投债指数。
+#   ETF 完全复制跟踪 H11098，理论 beta=1；实测 181 配对样本（2026-03~11-27）
+#   OLS beta=1.0131、相关 0.878 ⇒ 直接 β=1 最优（不拟合，避免过拟合噪声）：
+#     H11098 β=1   ：|err|中位 0.55bp、max 10.67bp、rmse 1.41bp
+#     950245 β=0.65：|err|中位 0.56bp、max 12.77bp、rmse 1.67bp（旧口径，降为兜底）
+#   H11098 为全价市值指数且月末剔除派息（≈财富指数），涨幅已含票息 ⇒ 不叠 carry。
+_SSE_UCIB_IDX = "H11098"
+_SSE_UCIB_BETA = 1.0
+_SSE_UCIB_IDX_NAME = "上证城投债指数(H11098)"
+# 兜底：中证信用债指数日涨跌 × 实测折算 beta（H11098 日线不可得时用）。
+#   beta 0.65 来自 90/182/217 个样本的稳定回归（0.654/0.638/0.641，相关 ~0.90），
+#   不是季报持仓比例；财富指数已含票息，故不再叠加 carry。
+_SSE_CREDIT_IDX = "950245"
+_SSE_CREDIT_BETA = 0.65
+_SSE_CREDIT_IDX_NAME = "上证基准做市公司债指数(950245)"
+# 2026-11-28：511090/511130（30Y 国债 ETF）历史口径改用中证30年期国债指数。
+#   931080 样本 = 30Y 国债期货可交割券，与两只 ETF 的 PCF 篮子高度重合，
+#   **财富指数**（净价+应计利息，日涨跌已含票息）⇒ 不再叠加 carry。
+#   walk-forward 实测（182 配对样本，近60日）：
+#     511130 相关 0.990（原 TL 期货代理 0.953），|err|中位 2.18bp（原 5.5bp）
+#     511090 相关 0.964（原 TL 期货代理 0.915），|err|中位 4.10bp（原 7.2bp）
+#   beta=1.0 即最优附近（OLS 1.06/0.99），且与实时 PCF 逐券口径方向一致。
+# 🔴 2026-11-29：511130 跟踪标的更正为上交所基准 —— 上证30年期国债指数 950175
+#   （博时上证30年期国债ETF 的官方比较基准；此前误用 931080 中证30年期国债指数）。
+#   实测 950175 与 931080 在 csindex perf 接口返回的日涨跌/收盘点位逐日完全相同
+#   （183 个共同交易日 pct/close 全一致），故误差水平不变；此处改的是标的口径正确性
+#   与展示名称，避免历史页标错基准。511090（鹏扬）仍保留 931080。
+_SSE_30Y_IDX_511130 = "950175"
+_SSE_30Y_IDX_NAME_511130 = "上证30年期国债指数(950175)"
+_SSE_30Y_IDX = "931080"                 # 511090 沿用
+_SSE_30Y_BETA = 1.0
+_SSE_30Y_IDX_NAME = "中证30年期国债指数(931080)"
+
+
+def _sse_30y_cfg(code):
+    """按基金代码返回 (指数代码, 指数展示名)。511130 用上证 950175，其余用中证 931080。"""
+    if code == '511130':
+        return _SSE_30Y_IDX_511130, _SSE_30Y_IDX_NAME_511130
+    return _SSE_30Y_IDX, _SSE_30Y_IDX_NAME
+# 2026-11-28：511520（政金债 ETF）历史兜底口径 —— 无 CFETS/PCF 真实逐券的
+#   日期，原来用活跃10Y国债期货代理（|err|中位 2.48bp、max 12.06bp）。
+#   改用 931277 中证政策性金融债10+年指数（财富指数，日涨跌已含票息）：
+#   实测相关 0.917、OLS beta 0.705、代理段 |err|中位 1.24bp、max 8.51bp。
+#   ⚠️ 511520 主口径仍是 CFETS/PCF 逐券真实全价（更准），指数只替换期货代理段。
+_SSE_POLICY_IDX = "931277"
+_SSE_POLICY_BETA = 0.705
+_SSE_POLICY_IDX_NAME = "中证政策性金融债10+年指数(931277)"
 
 # 🔴 2026-11-17：先收录、估值算法后续补的标的。
 #   2026-11-17 晚已接入算法（见 core/bond_cash_etf_valuation.py），本集合现仅作
@@ -201,21 +251,23 @@ def _active_cffex_code(prefix="T", as_of=None):
     return cands[0] if cands else "%s%02d12" % (prefix, as_of.year % 100)
 
 
-# ── 交易日历（国庆调休等；⚠️ 2026 具体安排需东哥核对官方通知）──
+# ── 交易日历（2026-11-28 按上交所/深交所官方休市公告校正）──
+# 官方公告：https://www.sse.com.cn/disclosure/dealinstruc/closed/
+#   元旦 1/1~1/3；春节 2/15~2/23（2/23 周一休市）；清明 4/4~4/6；
+#   劳动节 5/1~5/5；端午 6/19~6/21；中秋 9/25~9/27；国庆 10/1~10/7。
+#   9/20、10/10 为周末休市 —— **A股周末从不因调休上班而开市**。
 _CN_HOLIDAYS_2026 = {
-    "2026-01-01", "2026-01-02",
+    "2026-01-01", "2026-01-02", "2026-01-03",
     "2026-02-15", "2026-02-16", "2026-02-17", "2026-02-18", "2026-02-19",
-    "2026-02-20", "2026-02-21", "2026-02-22",
+    "2026-02-20", "2026-02-21", "2026-02-22", "2026-02-23",
     "2026-04-04", "2026-04-05", "2026-04-06",
     "2026-05-01", "2026-05-02", "2026-05-03", "2026-05-04", "2026-05-05",
     "2026-06-19", "2026-06-20", "2026-06-21",
-    "2026-09-25",                     # 中秋
+    "2026-09-25", "2026-09-26", "2026-09-27",   # 中秋 9/25~9/27
     "2026-10-01", "2026-10-02", "2026-10-03", "2026-10-04",
-    "2026-10-05", "2026-10-06", "2026-10-07",   # 国庆 10-1~7（用户明示）
+    "2026-10-05", "2026-10-06", "2026-10-07",   # 国庆 10/1~10/7
 }
-_CN_MAKEUP_2026 = {                # 调休上班的周末（视为交易日）
-    "2026-09-27", "2026-10-10", "2026-10-11",
-}
+_CN_MAKEUP_2026 = set()            # 调休上班的周末 ≠ A股交易日，故为空
 
 
 def _is_trading_day(d):
@@ -226,6 +278,35 @@ def _is_trading_day(d):
         return False
     return s not in _CN_HOLIDAYS_2026
 
+
+def _next_trading_day(d):
+    """d 之后的第一个交易日（d 本身不计）。"""
+    cur = d + timedelta(days=1)
+    while not _is_trading_day(cur):
+        cur += timedelta(days=1)
+    return cur
+
+
+def _nav_accrual_days(d):
+    """货币型 NAV 在交易日 d 的应计天数。
+
+    官方净值把周末/节假日计息归入前一个交易日：
+      普通交易日 → 1 天；周五 → 3 天；节前最后交易日 → 距下一交易日的自然日数。
+    """
+    d = d.date() if isinstance(d, datetime) else d
+    return max((_next_trading_day(d) - d).days, 1)
+
+
+def _interval_nav_accrual_days(d1, d2):
+    """区间 (d1, d2] 内货币型应计天数之和（按交易日归属周末/节假日）。"""
+    d1 = d1.date() if isinstance(d1, datetime) else d1
+    d2 = d2.date() if isinstance(d2, datetime) else d2
+    total, cur = 0, d1 + timedelta(days=1)
+    while cur <= d2:
+        if _is_trading_day(cur):
+            total += _nav_accrual_days(cur)
+        cur += timedelta(days=1)
+    return total
 
 
 # ── 净值历史：天天基金 f10/lsjz ──
@@ -309,7 +390,7 @@ _nav_cache = _BondNavCache()
 
 
 def calc_avg_daily_growth(history, weekend_on, days=20):
-    """history: [(date_str, nav), ...] 降序（[0] 最新）。返回日均增量或 None。"""
+    """history: [(date_str, nav), ...] 降序（[0] 最新）。返回近 days 个日增量的中位数或 None。"""
     if len(history) < 3:
         return None
     daily_rates = []
@@ -318,24 +399,25 @@ def calc_avg_daily_growth(history, weekend_on, days=20):
         newer = history[i - 1]
         nav_change = newer[1] - older[1]
         try:
-            d1 = datetime.strptime(older[0], "%Y-%m-%d")
             d2 = datetime.strptime(newer[0], "%Y-%m-%d")
-            delta_days = (d2 - d1).days
         except ValueError:
-            delta_days = 1
-        # 货币型每日计息（含周末/节假日），accrual = 自然日天数
-        accrual = max(delta_days, 1)
+            continue
+        if not _is_trading_day(d2):
+            continue
+        # 🔴 货币基金官方净值把周末/节假日计息归到前一个交易日（周五≈3天、
+        # 节前最后交易日≈距下一交易日自然日数）。不能用 (d2-d1).days 当计息天数，
+        # 否则周五被当 1 天、周一被当 3 天，日均增量会被系统性高估。
+        accrual = _nav_accrual_days(d2)
         daily_rates.append(nav_change / accrual)
     if not daily_rates:
         return None
     recent = daily_rates[-min(len(daily_rates), days):]
-    if len(recent) >= 4:
-        mean = sum(recent) / len(recent)
-        std = (sum((x - mean) ** 2 for x in recent) / len(recent)) ** 0.5
-        filtered = [x for x in recent if abs(x - mean) < 5 * std]
-        if len(filtered) >= 3:
-            recent = filtered
-    return sum(recent) / len(recent)
+    # 🔴 2026-11-28：均值 → 中位数。货币基金日增量偶尔有结算日跳变，
+    #   中位数天然抗异常值，且不必再做 5σ 过滤（过滤本身会引入阈值抖动）。
+    #   walk-forward 实测（198 交易日，修正交易日历后）：
+    #     均值 中位|误差| 0.039bp / max 0.396bp
+    #     中位数 中位|误差| 0.021bp / max 0.345bp
+    return statistics.median(recent)
 
 
 # ── 国债期货 T2609 / TF2609（新浪）──
@@ -679,7 +761,7 @@ def estimate_bond_nav(code, treasury_pct=None, futures_pct=None):
         out["index_nm"] = sig_nm
         return out
 
-    # ══ 511880 / 511990 / 其他货币型：日均增长法（每个自然日都计息）══
+    # ══ 511880 / 511990 / 其他货币型：近20日增量中位数（周末/节假日归前一交易日）══
     avg = calc_avg_daily_growth(history, meta.get('weekend_on'), days=20)
     out["method"] = "avg_daily_growth"
     if avg is None:
@@ -691,11 +773,10 @@ def estimate_bond_nav(code, treasury_pct=None, futures_pct=None):
     except ValueError:
         out["est"] = latest_nav
         return out
-    est = latest_nav
-    cur = last_dt + timedelta(days=1)
-    while cur.strftime("%Y-%m-%d") <= today:
-        est += avg          # 货币型每个自然日都计息（含周末/节假日）
-        cur += timedelta(days=1)
+    # 按官方净值归属规则累加：周五/节前最后交易日要计入周末或假期息。
+    _today_d = datetime.strptime(today, "%Y-%m-%d")
+    accrual = _interval_nav_accrual_days(last_dt, _today_d)
+    est = latest_nav + avg * accrual
     out["est"] = round(est, 4)
     out["idx_chg"] = None
     out["index_nm"] = None
@@ -707,7 +788,7 @@ def estimate_bond_nav(code, treasury_pct=None, futures_pct=None):
 #
 # 口径与 LOF 的 static_val 引擎同构（公布 nav(D) 之前的预估，随后核对答案）：
 #   static_val(D) = nav(D-1) + 票息 + 方向项(D)
-#     · 511880：nav(D-1) + 日均增量 × 计息天数(D-1→D，周末效应同日均增长法)
+#     · 511880：nav(D-1) + 近20日增量中位数 × 计息天数(D-1→D，周末归前一交易日)
 #     · 511360：nav(D-1) + 0.003 + 0.07 × 国债指数000012日涨幅%
 #     · 511520：nav(D-1) + 0.02 + nav(D-1) × 方向%(D)/100
 #       方向：活跃 10Y 国债期货日K（新浪 InnerFuturesNewService，按估值日动态取合约）优先；
@@ -901,7 +982,7 @@ def static_history_bond(code, days=30, db=None, refresh=False):
         历史日按 Δy=0 的纯票息口径复算，与实时同算法；国债指数只作展示列。
       · 511520：优先 CFETS 逐券估值全价两日变动（与实时 cfets 路径同算法），
         其次本地 PCF 逐日快照真实全价变动，最后才用「逐券carry + 曲线/代理方向」。
-      · 511880：日均增长法（未变更）。
+      · 511880：近20日增量中位数法（2026-11-28 由均值改中位数，交易日历同步校正）。
     数据不足（净值 <2 行 / 无 PCF 快照也无方向数据）的日期不出行 —— 宁空勿错。"""
     import sqlite3
     if refresh:
@@ -980,6 +1061,39 @@ def static_history_bond(code, days=30, db=None, refresh=False):
     pcf360_series, frr_series = {}, {}
     cfets_static = {}
     _csi_series = {}
+    if code in ('511090', '511130'):
+        # 30Y 国债 ETF 历史口径 = 对应基准指数日涨跌（财富指数含票息，不叠 carry）。
+        #   511130 → 上证30年期国债指数 950175（官方跟踪基准，2026-11-29 更正）
+        #   511090 → 中证30年期国债指数 931080
+        #   两指数实测日涨跌完全相同，故误差水平不变；指数源不可得时退回 TL 代理并标 degraded。
+        try:
+            import bond_cash_etf_valuation as _cbe
+            _idx_code_30y, _ = _sse_30y_cfg(code)
+            _csi_series = _cbe.csi_series_long(_idx_code_30y, segments=6)
+        except Exception as e:
+            logger.debug("[bond] %s 30Y国债指数日线不可用: %s", code, e)
+            _csi_series = {}
+    _ucib_ok = False
+    if code == '511220':
+        # 🔴 2026-11-29：主驱动 = 跟踪基准 H11098 上证城投债指数（β=1）。
+        #   2026-11-28 曾改用 950245×0.65，实测 rmse 1.67bp/max 12.77bp；
+        #   换基准本身 H11098 后 rmse 1.41bp/max 10.67bp，且语义就是"跟踪误差"。
+        #   H11098 日线不可得才退回 950245×0.65，再不可得退纯票息。
+        try:
+            import bond_cash_etf_valuation as _cbe
+            _ucib_series = _cbe.csi_series_long(_SSE_UCIB_IDX, segments=6)
+            if len(_ucib_series) >= 2:
+                _csi_series = _ucib_series
+                _ucib_ok = True
+        except Exception as e:
+            logger.debug("[bond] 511220 上证城投债指数日线不可用: %s", e)
+        if not _ucib_ok:
+            try:
+                import bond_cash_etf_valuation as _cbe
+                _csi_series = _cbe.csi_series_long(_SSE_CREDIT_IDX, segments=6)
+            except Exception as e:
+                logger.debug("[bond] 511220 信用债指数日线不可用: %s", e)
+                _csi_series = {}
     if code in _CASH_BOND_ETF_CODES:
         # 🔴 2026-11-17：现金管理类「交易所信用债 ETF」历史口径。
         #   驱动 = 中证指数官方日涨跌（财富指数，涨幅已含票息，故不叠 carry）。
@@ -1027,12 +1141,19 @@ def static_history_bond(code, days=30, db=None, refresh=False):
     elif code == '511520':
         # 2026-11-13 起 511520 跟踪标的改为「国开10Y活跃利率债」。
         # 历史方向优先级：
-        #   1) 本地逐日 PCF 快照（bond_pcf_valuation.static_val_from_pcf）——
-        #      完全由基金公司公布的实际全价变化驱动，零推算，最准；
-        #   2) 无 PCF 快照的历史日 → 活跃10Y国债期货日K（旧口径，作为国开10Y的
-        #      同向代理，合约按估值日自动换月）；
-        #   3) 期货也缺 → 国债指数000012 代理。
+        #   1) CFETS 逐券估值全价两日变动（第三方估值，最准）；
+        #   2) 本地逐日 PCF 快照（bond_pcf_valuation.static_val_from_pcf）；
+        #   3) 🔴 2026-11-28：以上都无的真实历史日 → 931277 中证政策性金融债
+        #      10+年指数日涨跌 × beta 0.705（财富指数含票息，不叠 carry）。
+        #      实测代理段 |err| 2.48bp→1.24bp、max 12.06→8.51bp；
+        #   4) 指数也缺 → 国债指数000012 / 期货兜底（旧口径）。
         # 每行用 dir_src 标注实际口径，避免把代理数据误认为国开10Y真实价格。
+        try:
+            import bond_cash_etf_valuation as _cbe
+            _csi_series = _cbe.csi_series_long(_SSE_POLICY_IDX, segments=6)
+        except Exception as e:
+            logger.debug("[bond] 511520 政策性金融债指数日线不可用: %s", e)
+            _csi_series = {}
         _cur_cc = _active_cffex_code("T")
         _fetch_futures_kline(_cur_cc)
         tr = _treasury_series(db)          # 代理回退源
@@ -1151,14 +1272,16 @@ def static_history_bond(code, days=30, db=None, refresh=False):
             if avg_511880 is None:
                 continue
             try:
-                accr = _accrual_days(datetime.strptime(d0, "%Y-%m-%d"),
-                                     datetime.strptime(d, "%Y-%m-%d"), weekend_on)
+                accr = _interval_nav_accrual_days(
+                    datetime.strptime(d0, "%Y-%m-%d"),
+                    datetime.strptime(d, "%Y-%m-%d"))
             except ValueError:
                 continue
             static = nav_prev + avg_511880 * accr
-            algo = {"id": "511880_avg_growth_v1", "name": "日均增长法",
-                    "mode": "近20日日均增量×计息天数", "src": "官方净值历史",
-                    "note": "货币型每日计息（含周末/节假日）"}
+            algo = {"id": "511880_avg_growth_v1", "name": "近20日增量中位数法",
+                    "mode": "近20日增量中位数×计息天数", "src": "官方净值历史",
+                    "note": ("周末/节假日计息归入前一个交易日（周五≈3天）；"
+                             "中位数抗结算日跳变，walk-forward 中位误差 0.021bp/max 0.345bp")}
         elif code == '511360':
             # 国债指数只作参考展示（取不到留空，不再影响估值出行）
             if len(tr) >= 2:
@@ -1237,79 +1360,147 @@ def static_history_bond(code, days=30, db=None, refresh=False):
                         "src": "本地PCF快照",
                         "note": "基金公司公布的实际全价变化驱动"}
             if static is None:
-                cc = _active_cffex_code("T", as_of=datetime.strptime(d, "%Y-%m-%d").date())
-                fut = _fetch_futures_kline(cc)          # 按合约缓存，逐日复用
+                # 🔴 2026-11-28：无真实逐券数据的历史日，优先用 931277 政金债指数
+                #   （财富指数含票息）替代期货代理，实测 |err| 2.48→1.24bp。
+                _v = _csi_series.get(d) if _csi_series else None
+                _have_idx = bool(_v and _v.get("pct") is not None and nav_prev > 0)
+                if _have_idx:
+                    static = nav_prev * (1.0 + _SSE_POLICY_BETA * _v["pct"] / 100.0)
+                    idx_close, idx_pct = _v.get("close"), _v["pct"]
+                    dir_src = "policy_idx_proxy"
+                    algo = {"id": "511520_policy_index_proxy",
+                            "name": "政金债指数×beta（期货代理段替换）",
+                            "mode": "nav(D-1)×(1+%.3f×指数(D)涨幅)" % _SSE_POLICY_BETA,
+                            "src": _SSE_POLICY_IDX_NAME,
+                            "note": ("财富指数涨幅已含票息故不叠 carry；"
+                                     "仅用于无 CFETS/PCF 真实逐券的历史日；"
+                                     "实测 |err|中位 1.24bp、max 8.51bp")}
+                if not _have_idx:
+                    cc = _active_cffex_code("T", as_of=datetime.strptime(d, "%Y-%m-%d").date())
+                    fut = _fetch_futures_kline(cc)      # 按合约缓存，逐日复用
+                    if d in fut:
+                        prev_fd = [x for x in sorted(fut) if x < d]
+                        if prev_fd and fut[prev_fd[-1]] > 0:
+                            pct = (fut[d] / fut[prev_fd[-1]] - 1) * 100
+                            fut_close, fut_pct = fut[d], pct
+                            dir_src = "futures_proxy"
+                    if pct is None and len(tr) >= 2:
+                        b_d, b_px = _close_on_or_before(tr, d0)
+                        c_d, c_px = _close_on_or_before(tr, d)
+                        if b_px and c_px:
+                            pct = (c_px / b_px - 1) * 100
+                            dir_src = "treasury_proxy"
+                if static is None and pct is None:
+                    continue
+                if static is not None:
+                    # 指数已给出 static，跳过下方 carry+方向 的重复叠加
+                    pass
+                else:
+                    # 无第三方估值的历史日：债券 99.52% → 逐券carry + 方向项；
+                    # 逆回购 0.48% → 只赚回购息
+                    try:
+                        _cd = _accrual_days(datetime.strptime(d0, "%Y-%m-%d"),
+                                            datetime.strptime(d, "%Y-%m-%d"), weekend_on)
+                    except ValueError:
+                        _cd = 1
+                    static = (nav_prev
+                              + _bw * (_carry_unit * _cd + nav_prev * pct / 100.0)
+                              + _rw * nav_prev * _repo_r * _cd / 365.0)
+                    algo = {"id": "511520_carry_direction_v2",
+                            "name": "逐券carry+曲线/代理方向",
+                            "mode": "99.52%×(逐券carry+方向) + 0.48%×GC001",
+                            "src": "方向=" + (dir_src or "none"),
+                            "note": "日票息由成份券反推（非固定6.5厘）；"
+                                    "方向为同向代理，非国开10Y真实价格"}
+        elif code in ('511090', '511130'):
+            # 30Y 国债ETF 历史口径主驱动 = 对应基准指数日涨跌（财富指数含票息，
+            #   beta=1.0 不叠 carry）。511130 用上证 950175（官方跟踪基准），
+            #   511090 用中证 931080。两指数日涨跌实测逐日相同，误差水平不变。
+            #   指数日线取不到才退回 TL 期货代理（标 degraded，不冒充精确口径）。
+            _idx_code_30y, _idx_name_30y = _sse_30y_cfg(code)
+            _v = _csi_series.get(d) if _csi_series else None
+            if _v and _v.get("pct") is not None and nav_prev > 0:
+                static = nav_prev * (1.0 + _SSE_30Y_BETA * _v["pct"] / 100.0)
+                idx_close, idx_pct = _v.get("close"), _v["pct"]
+                dir_src = "csi_30y_index"
+                algo = {"id": "bond_sse_30y_index_v1",
+                        "name": "30Y国债指数×折算beta（历史回测）",
+                        "mode": "nav(D-1)×(1+%.2f×指数(D)涨幅)" % _SSE_30Y_BETA,
+                        "src": _idx_name_30y,
+                        "note": ("财富指数涨幅已含票息故不叠 carry；基准=%s；"
+                                 "实测相关 %.2f、|err|中位 "
+                                 "2.18bp(511130)/4.10bp(511090)" % (
+                                     _idx_name_30y,
+                                     0.990 if code == '511130' else 0.964))}
+            else:
+                # 指数日线不可得 → 退回原 TL 期货代理 + 组合票息，明确标 degraded
+                try:
+                    nd = (datetime.strptime(d, "%Y-%m-%d")
+                          - datetime.strptime(d0, "%Y-%m-%d")).days
+                except ValueError:
+                    nd = 1
+                cc = _active_cffex_code("TL", as_of=datetime.strptime(d, "%Y-%m-%d").date())
+                fut = _fetch_futures_kline(cc)
                 if d in fut:
                     prev_fd = [x for x in sorted(fut) if x < d]
                     if prev_fd and fut[prev_fd[-1]] > 0:
                         pct = (fut[d] / fut[prev_fd[-1]] - 1) * 100
                         fut_close, fut_pct = fut[d], pct
-                        dir_src = "futures_proxy"
-                if pct is None and len(tr) >= 2:
-                    b_d, b_px = _close_on_or_before(tr, d0)
-                    c_d, c_px = _close_on_or_before(tr, d)
-                    if b_px and c_px:
-                        pct = (c_px / b_px - 1) * 100
-                        dir_src = "treasury_proxy"
-                if pct is None:
-                    continue
-                # 无第三方估值的历史日：债券 99.52% → 逐券carry + 方向项；
-                # 逆回购 0.48% → 只赚回购息
-                try:
-                    _cd = _accrual_days(datetime.strptime(d0, "%Y-%m-%d"),
-                                        datetime.strptime(d, "%Y-%m-%d"), weekend_on)
-                except ValueError:
-                    _cd = 1
-                static = (nav_prev
-                          + _bw * (_carry_unit * _cd + nav_prev * pct / 100.0)
-                          + _rw * nav_prev * _repo_r * _cd / 365.0)
-                algo = {"id": "511520_carry_direction_v2",
-                        "name": "逐券carry+曲线/代理方向",
-                        "mode": "99.52%×(逐券carry+方向) + 0.48%×GC001",
-                        "src": "方向=" + (dir_src or "none"),
-                        "note": "日票息由成份券反推（非固定6.5厘）；"
-                                "方向为同向代理，非国开10Y真实价格"}
-        elif code in ('511090', '511130'):
-            # 30Y 国债ETF：历史方向 = 活跃 TL 期货日K涨跌×TL_RATIO + 组合票息。
-            #   TL 合约按估值日自动换月；ratio 与实时估值同源（bond_sse_pcf_valuation）。
-            try:
-                nd = (datetime.strptime(d, "%Y-%m-%d")
-                      - datetime.strptime(d0, "%Y-%m-%d")).days
-            except ValueError:
-                nd = 1
-            cc = _active_cffex_code("TL", as_of=datetime.strptime(d, "%Y-%m-%d").date())
-            fut = _fetch_futures_kline(cc)
-            if d in fut:
-                prev_fd = [x for x in sorted(fut) if x < d]
-                if prev_fd and fut[prev_fd[-1]] > 0:
-                    pct = (fut[d] / fut[prev_fd[-1]] - 1) * 100
-                    fut_close, fut_pct = fut[d], pct
-                    dir_src = "tl_proxy"
-                    carry = nav_prev * _SSE_Y30 / 365.0 / 100.0 * nd
-                    static = nav_prev * (1 + pct / 100.0 * _SSE_TL_RATIO) + carry
-                    algo = {"id": "bond_sse_pcf_v1",
-                            "name": "TL期货代理+组合票息",
-                            "mode": "nav(D-1)×(1+TL涨跌×%.2f) + 票息(%.2f%%年化)"
-                                   % (_SSE_TL_RATIO, _SSE_Y30),
-                            "src": "30年国债期货%s 日K" % cc,
-                            "note": "历史回测口径；实时优先活跃券Δy，此处统一TL代理"}
+                        dir_src = "tl_proxy_degraded"
+                        carry = nav_prev * _SSE_Y30 / 365.0 / 100.0 * nd
+                        static = nav_prev * (1 + pct / 100.0 * _SSE_TL_RATIO) + carry
+                        algo = {"id": "bond_sse_pcf_v1",
+                                "name": "TL期货代理+组合票息（指数不可得兜底）",
+                                "mode": "nav(D-1)×(1+TL涨跌×%.2f) + 票息(%.2f%%年化)"
+                                       % (_SSE_TL_RATIO, _SSE_Y30),
+                                "src": "30年国债期货%s 日K" % cc,
+                                "note": "%s 指数日线缺失，退回 TL 期货代理；误差会放大"
+                                        % _idx_code_30y}
             if static is None:
                 continue
-        elif code == '511220':
-            # 城投债ETF：历史无逐日银行间信用 Δy 序列 → 纯票息口径
-            #   （信用利差日变动小，票息是主要驱动；明确标注不冒充精确值）。
+        elif code == '511220' and _ucib_ok:
+            # 🔴 2026-11-29：主口径 = 跟踪基准 H11098 日涨跌，β=1。
+            #   ETF 完全复制跟踪该指数，181 样本 OLS beta=1.0131 ⇒ 直接取 1；
+            #   全价指数月末剔派息（≈财富指数），涨幅含票息故不叠 carry。
+            _v = _csi_series.get(d) if _csi_series else None
+            if _v and _v.get("pct") is not None and nav_prev > 0:
+                static = nav_prev * (1.0 + _SSE_UCIB_BETA * _v["pct"] / 100.0)
+                idx_close, idx_pct = _v.get("close"), _v["pct"]
+                dir_src = "ucib_index"
+                algo = {"id": "bond_sse_ucib_index_v1",
+                        "name": "跟踪基准指数×1（历史回测）",
+                        "mode": "nav(D-1)×(1+%s(D)涨幅)" % _SSE_UCIB_IDX,
+                        "src": "中证指数 %s 日线" % _SSE_UCIB_IDX,
+                        "note": ("β=1（181样本 OLS 1.0131/相关0.878，完全复制跟踪）"
+                                 "；实测 |err|中位 0.55bp、max 10.67bp、rmse 1.41bp")}
+        if code == '511220' and static is None:
+            # 兜底1：H11098 日线不可得 → 950245 × 0.65（2026-11-28 口径）
+            _v = _csi_series.get(d) if _csi_series else None
+            if _v and _v.get("pct") is not None and nav_prev > 0:
+                static = nav_prev * (1.0 + _SSE_CREDIT_BETA * _v["pct"] / 100.0)
+                idx_close, idx_pct = _v.get("close"), _v["pct"]
+                dir_src = "csi_credit_beta"
+                algo = {"id": "bond_sse_credit_index_v1",
+                        "name": "信用债指数×折算beta（H11098不可得兜底）",
+                        "mode": "nav(D-1)×(1+%.2f×指数(D)涨幅)" % _SSE_CREDIT_BETA,
+                        "src": "中证指数 %s 日线" % _SSE_CREDIT_IDX,
+                        "note": ("上证城投债指数日线缺失，退回 950245×0.65；"
+                                 "beta=0.65 为 90/182/217 样本回归折算，"
+                                 "实测 |err|中位 0.56bp、max 12.77bp")}
+        if code == '511220' and static is None:
+            # 兜底2：指数全线不可得 → 退回旧纯票息，但明确标 degraded，不冒充精确口径
             try:
                 nd = (datetime.strptime(d, "%Y-%m-%d")
                       - datetime.strptime(d0, "%Y-%m-%d")).days
             except ValueError:
                 nd = 1
             static = nav_prev * (1 + _SSE_Y_CREDIT / 365.0 / 100.0 * nd)
-            dir_src = "credit_carry_only"
-            algo = {"id": "bond_sse_pcf_v1",
-                    "name": "信用纯票息（历史回测）",
+            dir_src = "credit_carry_degraded"
+            algo = {"id": "bond_sse_credit_carry_degraded",
+                    "name": "信用纯票息（指数不可得兜底）",
                     "mode": "nav(D-1)×(1+%.2f%%/365×天数)" % _SSE_Y_CREDIT,
-                    "src": "银行间城投债收益率中位数（当前值近似）",
-                    "note": "实时用城投/中票Δy代理；历史日无逐日Δy序列，纯票息复算"}
+                    "src": "城投组合收益率近似（无逐日行情）",
+                    "note": "中证指数日线缺失，退回纯票息；误差会随信用利差变动累积"}
         if static is None or static <= 0:
             continue
         p = px.get(d, (None, None))
@@ -1349,9 +1540,16 @@ def static_history_bond(code, days=30, db=None, refresh=False):
         if code in ('511090', '511130'):
             row["futures_close"], row["futures_pct"] = fut_close, fut_pct
             row["dir_src"] = dir_src or "none"
-            row["drv_name"] = "30年国债期货TL(参考)"
+            row["idx_close"], row["idx_pct"] = idx_close, idx_pct
+            _iname30y = _sse_30y_cfg(code)[1]
+            row["drv_name"] = (_iname30y if dir_src == "csi_30y_index"
+                               else "30年国债期货TL(参考)")
         if code == '511220':
-            row["dir_src"], row["drv_name"] = dir_src or "none", "银行间城投债(代理)"
+            _drv_nm = (_SSE_UCIB_IDX_NAME if dir_src == "ucib_index"
+                       else _SSE_CREDIT_IDX_NAME if dir_src == "csi_credit_beta"
+                       else "纯票息(城投)")
+            row["dir_src"], row["drv_name"] = dir_src or "none", _drv_nm
+            row["idx_close"], row["idx_pct"] = idx_close, idx_pct
         if code in _CASH_BOND_ETF_CODES:
             row["idx_close"], row["idx_pct"] = idx_close, idx_pct
             row["drv_name"] = CASH_BOND_ETF_META_NM.get(code)
