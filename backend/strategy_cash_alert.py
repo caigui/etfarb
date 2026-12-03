@@ -115,7 +115,7 @@ _ensure_db_env()
 INTERVAL = 300                      # 轮询间隔（秒）= 5 分钟
 DEFAULT_API_PORT = 8102             # 与 backend/app.py DEFAULT_PORT 一致
 API_TIMEOUT = 20                    # 本机 API 超时（秒）
-TRADING_WINDOW = (9 * 60 + 5, 15 * 60 + 30)   # 交易日 09:05–15:30（提醒时段）
+TRADING_WINDOW = (9 * 60 + 15, 15 * 60 + 30)  # 交易日 09:15–15:30（提醒时段）
 TITLE = "债券/现金管理ETF 实时溢价提醒"
 DAILY_ONCE = True                   # 每个交易日只在首次触发时推送一次
 STATE_FILE = os.path.join(LOG_DIR, "strategy_cash_alert_state.json")
@@ -302,7 +302,7 @@ def _fmt_bp(bp):
 
 
 def _is_trading_session(now=None):
-    """交易日 09:05–15:30 视为提醒时段。节假日休市不发提醒（复用项目交易日历）。"""
+    """交易日 09:15–15:30 视为提醒时段。节假日休市不发提醒（复用项目交易日历）。"""
     now = now or datetime.datetime.now()
     if now.weekday() >= 5:
         return False
@@ -831,9 +831,11 @@ def run_once(dry_run=False, ignore_session=False, prefer_api=True, force=False):
       · 无触发 / 今日已推送 / 钉钉静默窗口 → sent=False，reason 说明原因。
     """
     now = datetime.datetime.now()
-    # if not ignore_session and not _is_trading_session(now):
-    #     _logf("非交易时段，跳过本轮（%s）" % now.strftime("%Y-%m-%d %H:%M:%S"))
-    #     return {"ok": True, "sent": False, "hits": 0, "items": [], "reason": "非交易时段"}
+    # 🔴 时段门控必须开着：此前被注释掉，导致凌晨等非交易时段也照常取数并推送，
+    #    而那时行情是上一交易日的旧值，会误报。--all-hours 可显式放行（自测用）。
+    if not ignore_session and not _is_trading_session(now):
+        _logf("非交易时段，跳过本轮（%s）" % now.strftime("%Y-%m-%d %H:%M:%S"))
+        return {"ok": True, "sent": False, "hits": 0, "items": [], "reason": "非交易时段"}
 
     try:
         rows, source = fetch_rows(prefer_api=prefer_api)
