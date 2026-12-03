@@ -115,7 +115,7 @@ _ensure_db_env()
 INTERVAL = 300                      # 轮询间隔（秒）= 5 分钟
 DEFAULT_API_PORT = 8102             # 与 backend/app.py DEFAULT_PORT 一致
 API_TIMEOUT = 20                    # 本机 API 超时（秒）
-TRADING_WINDOW = (9 * 60 + 15, 15 * 60 + 5)   # 工作日 09:15–15:05（宽松覆盖集合竞价/尾盘）
+TRADING_WINDOW = (9 * 60 + 5, 15 * 60 + 30)   # 交易日 09:05–15:30（提醒时段）
 TITLE = "债券/现金管理ETF 实时溢价提醒"
 DAILY_ONCE = True                   # 每个交易日只在首次触发时推送一次
 STATE_FILE = os.path.join(LOG_DIR, "strategy_cash_alert_state.json")
@@ -302,10 +302,16 @@ def _fmt_bp(bp):
 
 
 def _is_trading_session(now=None):
-    """工作日 09:15–15:05 视为交易时段。节假日不另判（休市时价格不动，无新信号）。"""
+    """交易日 09:05–15:30 视为提醒时段。节假日休市不发提醒（复用项目交易日历）。"""
     now = now or datetime.datetime.now()
     if now.weekday() >= 5:
         return False
+    try:
+        import cash_arb_advisor
+        if not cash_arb_advisor._is_td(now.date()):
+            return False
+    except Exception:
+        pass
     hm = now.hour * 60 + now.minute
     return TRADING_WINDOW[0] <= hm <= TRADING_WINDOW[1]
 

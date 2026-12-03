@@ -614,12 +614,18 @@ def _init_iopv_alert_table():
 
 def _is_trading_time():
     """第一性原理：盘后才不调实时接口、不产生错误价。
-    A股 9:30-15:00 / 港股 9:30-16:00 → 取并集 9:15-16:00 工作日。"""
+    提醒窗口统一为交易日 09:05–15:30（用户指定）。"""
     now = datetime.now()
     if now.weekday() >= 5:
         return False
+    try:
+        import cash_arb_advisor
+        if not cash_arb_advisor._is_td(now.date()):
+            return False
+    except Exception:
+        pass
     hm = now.hour * 60 + now.minute
-    return 9 * 60 + 15 <= hm <= 16 * 60
+    return 9 * 60 + 5 <= hm <= 15 * 60 + 30
 
 
 def _iopv_realtime(code, trade_date=None):

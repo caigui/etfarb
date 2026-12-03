@@ -65,7 +65,7 @@ STATE_FILE = os.path.join(LOG_DIR, "strategy_money_fund_alert_state.json")
 
 # ============ 策略参数 ============
 INTERVAL = 300                      # 轮询间隔（秒）= 5 分钟
-TRADING_WINDOW = (9 * 60 + 15, 15 * 60 + 5)   # 工作日 09:15–15:05
+TRADING_WINDOW = (9 * 60 + 5, 15 * 60 + 30)   # 交易日 09:05–15:30（提醒时段）
 TITLE = "场内货基套利提示"
 THRESHOLD_PREMIUM = 0.003           # 溢价 >= 0.003%
 THRESHOLD_ANNUALIZED = 1.5          # 买入赎回 / 申购卖出年化 > 1.5%
@@ -127,9 +127,16 @@ def _fmt(x, nd=4):
 
 
 def _is_trading_session(now=None):
+    """交易日 09:05–15:30 视为提醒时段。节假日休市不发提醒（复用项目交易日历）。"""
     now = now or datetime.datetime.now()
     if now.weekday() >= 5:
         return False
+    try:
+        import cash_arb_advisor
+        if not cash_arb_advisor._is_td(now.date()):
+            return False
+    except Exception:
+        pass
     hm = now.hour * 60 + now.minute
     return TRADING_WINDOW[0] <= hm <= TRADING_WINDOW[1]
 
