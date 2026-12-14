@@ -239,7 +239,7 @@ def build_markdown(hits, reasons, source="集思录"):
     lines.append("")
     for it in hits:
         lines.append("- %s %s：%s" % (it["code"], it["name"], "；".join(reasons[it["code"]])))
-    lines.append(build_rules_markdown())
+    # 策略规则口径已统一在 readme.txt 备查，钉钉正文只发触发明细。
     return "\n".join(lines)
 
 

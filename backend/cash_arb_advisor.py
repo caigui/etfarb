@@ -375,7 +375,7 @@ def format_arb_markdown(res):
     规则口径已抽到 format_rules_markdown()，本函数只输出触发数据本身。
     """
     lines = []
-    lines.append("#### 💰 折溢价套利机会（跑赢 GC001 才有意义）\n")
+    lines.append("#### 💰 折溢价套利机会\n")
     lines.append("> 基准日 %s · GC001 年化 %.3f%%（%s）\n"
                  % (res["as_of"], res["repo_rate"] * 100, res["repo_src"]))
     any_hit = False

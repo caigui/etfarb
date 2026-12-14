@@ -824,7 +824,8 @@ def build_markdown(items, hits, source="api", ext_items=None, arb_res=None, arb_
         except Exception as e:
             arb_block = "\n\n> 套利明细渲染失败：%s\n" % e
 
-    return head + "\n".join(body) + detail + arb_block + build_rules_markdown(arb_res)
+    # 策略规则口径已统一在 readme.txt 备查，钉钉正文只发触发明细（含套利机会）。
+    return head + "\n".join(body) + detail + arb_block
 
 
 # ============ 单轮 ============
