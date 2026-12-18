@@ -1937,3 +1937,34 @@ core/bond_cash_etf_valuation.py
        511090 仍为中证931080。py_compile + node --check 通过。
   备份：_archive/bond_etf_valuation.py.bak_20261129_950175、
        fund_history.py.bak_20261129_950175、index.html.bak_20261129_950175。
+
+2026-12-18 债券模块新增 4 只 ETF（551560 / 159112 / 511260 / 511270）
+  需求：债券 TAB 增加 551560、159112、511260、511270。
+  入库：fund_profile 新增 4 行（脚本 core/_add_bond4.py，幂等，默认 dry-run）：
+        jsl_market='B' / category='债券' / fund_type='LOF' / val_method='bond'
+        551560 科创债ETF兴业       跟踪 932160 中证AAA科技创新公司债指数（沪）
+        159112 科创债ETF银华       跟踪 932160 中证AAA科技创新公司债指数（深）
+        511260 十年国债ETF国泰     跟踪 H11077 上证10年期国债指数（沪）
+        511270 10年地方债ETF海富通 跟踪 950109 上证10年期地方政府债指数（沪）
+        B 市场 16 → 20 只；B+C 共 22 只。
+  估值：4 只统一走 bond_cash_etf_valuation 指数日涨跌锚定
+        est = nav(T-1) × (1 + 指数当日涨跌%)，不叠 carry：
+        - 932160 为中证AAA科创债财富指数；H11077/950109 为全价（净价+应计利息）
+          指数，涨幅均已含票息，叠加会重复计息。
+        - 551560/159112 与 551030 同指数，互为兄弟 ETF；551030 的 peers 更新为
+          551560/159112（932158 仍作指数级优先代理）。
+        - 511260/511270 暂无同指数兄弟 ETF：盘中指数未发布时退化为 carry_only，
+          收盘后自动切回指数精确口径。
+        同步：bond_etf_valuation._CASH_BOND_ETF_CODES / IDX / NM、
+              fund_history._CASH_BOND_ETF_CODES / IDX_NM、_cash_bond_desc
+              （利率债与信用债的说明分开）。
+  提醒：strategy_cash_alert.CTRL_WATCH 增加 4 只（B+C 覆盖 22 只）：
+        551560/159112 → pure ±30bp；511260/511270 → longdur ±75bp；
+        极端波动监控随 CTRL_WATCH 自动纳入（新代码净值样本 <60 日时自动跳过基准）。
+  前端：frontend/index.html bondStaticTip 补充 5 个指数与利率债盘中口径说明。
+  数据：arb_master.db 已备份为 arb_master.db.bak_20261218_bond4（2.4MB）。
+  验证：py_compile 通过；模拟指数日涨跌验证 4 只均走 csi_index_daily、
+        511260 无指数时退化 carry_only；node --check 前端脚本语法通过；
+        csindex perf 实测 H11077 / 950109 返回日线（含 changePct）。
+  注意：本机网络对东财/上交所 SSL 偶发失败，未能在本机完成真实净值/PCF 联调；
+        部署到生产后需重启后端进程并强制刷新前端，待首个交易日核对实际净值误差。
