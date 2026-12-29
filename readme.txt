@@ -1968,3 +1968,35 @@ core/bond_cash_etf_valuation.py
         csindex perf 实测 H11077 / 950109 返回日线（含 changePct）。
   注意：本机网络对东财/上交所 SSL 偶发失败，未能在本机完成真实净值/PCF 联调；
         部署到生产后需重启后端进程并强制刷新前端，待首个交易日核对实际净值误差。
+
+2026-12-29 债券模块新增 1 只 ETF（511580 国债ETF招商）
+  需求：债券 TAB 增加 511580。
+  入库：fund_profile 新增 1 行（脚本 core/_add_bond5.py，幂等，默认 dry-run）：
+        jsl_market='B' / category='债券' / fund_type='LOF' / val_method='bond'
+        jsl_index_nm='国债及政金债0-3' / idx_name='中证国债及政策性金融债0-3年指数(932200)'
+        国债ETF招商（全称：招商中证国债及政策性金融债0-3年ETF，沪市），
+        跟踪 932200 中证国债及政策性金融债0-3年指数（久期≈1.23，修正久期≈1.21，样本 216）。
+        B 市场 20 → 21 只；B+C 共 23 只。
+  数据：unified_fund_history 回填 511580 净值/累计净值 385 行（2025-06-03~2026-12-28，
+        源腾讯 year_all，writer=etfarb:static_val，与每日采集线程同源）。
+  估值：走 bond_cash_etf_valuation 指数日涨跌锚定（est = nav(T-1) × (1 + 932200 当日涨跌%)，不叠 carry）：
+        - 932200 编制方案为「报告期样本总市值 + 报告期债券派息」，其中总市值 = Σ(净价+应计利息)×发行量，
+          即全价/财富口径，涨幅已含票息，叠加会重复计息。
+        - 暂无同指数兄弟 ETF（项目内未跟踪 932200）：盘中指数未发布时退化为 carry_only，
+          收盘后自动切回指数精确口径（同 511260/511270 路径）。
+        同步：bond_cash_etf_valuation.CASH_BOND_ETF_META（+ docstring 清单）、
+              bond_etf_valuation._CASH_BOND_ETF_CODES / IDX / NM、
+              fund_history._CASH_BOND_ETF_CODES / IDX_NM、_cash_bond_desc（全价利率债分支纳入 511580）。
+  提醒：strategy_cash_alert.CTRL_WATCH 增加 511580（B+C 覆盖 23 只）：
+        pure ±30bp（2026 年日净值 σ≈1.44bp，与 pure 档 1.3bp 同量级，≈21σ；
+        不随 10Y/30Y 的 longdur 档）；极端波动监控随 CTRL_WATCH 自动纳入。
+  前端：frontend/index.html bondStaticTip 补充 932200 与 511580 利率债盘中口径说明。
+  备份：arb_master.db → arb_master.db.bak_20261229_bond_511580。
+  验证：py_compile 通过；模拟指数日涨跌验证 511580 走 csi_index_daily、
+        无指数时退化 carry_only、目标日≤净值日走 anchor_only、全不可得走 cash_bond_unavailable；
+        模拟历史接口 static_history_bond 5 行均出数（drv_name=中证国债及政策性金融债0-3年指数(932200)）；
+        node --check 前端脚本语法通过。
+  注意：本机网络对中证指数官网 SSL 被断（curl 35/28），未能在本机实测 932200 真实日线；
+        部署到生产后需重启后端进程并强制刷新前端，待首个交易日核对实际净值误差。
+        另：start_dashboard.bat 里 ARB_MASTER_DB 指向 ..\lofarb-master\database\，本机该目录不存在，
+        实际按 core/db.py 的 LOFarb 路径生效（本次入库即写 LOFarb\database\arb_master.db）。

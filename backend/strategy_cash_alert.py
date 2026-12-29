@@ -149,6 +149,7 @@ VOL_TIERS = {
 #   mode = "below" : 溢价 ≤ th 才报（th 为负：折价/贴水单边）
 #   2026-11-23：从 5 只扩到全部 18 只（数据库 fund_profile 的 B+C 两个市场全覆盖），
 #   2026-12-18：债券新增 4 只后为 22 只（B 20 + C 2），继续全覆盖；
+#   2026-12-29：债券再新增 511580 后为 23 只（B 21 + C 2），继续全覆盖；
 #   解决「做市信用债/科创债 9 只此前完全没被监控」的问题。
 #   档位见 VOL_TIERS；th_bp 允许单标的覆盖（None = 用档位默认值）。
 CTRL_WATCH = {
@@ -172,6 +173,10 @@ CTRL_WATCH = {
     "551560": {"name": "科创债ETF兴业",  "tier": "pure", "mode": "both"},
     "159112": {"name": "科创债ETF银华",  "tier": "pure", "mode": "both"},
     "511220": {"name": "城投债ETF海富通", "tier": "pure", "mode": "both"},
+    # 2026-12-29 新增 511580（B 市场现 21 只 / B+C 共 23 只）：
+    #   0-3 年国债及政金债 ETF（久期≈1.23），2026 年日净值 σ≈1.44bp，与 pure 档同量级，
+    #   故归 pure ±30bp（≈21σ），不随 10Y/30Y 的 longdur 档。
+    "511580": {"name": "国债ETF招商",    "tier": "pure", "mode": "both"},
 
     # ---- 政金债/长久期：σ 4.4~17.8bp，阈值 ±75bp ----
     "511520": {"name": "政金债ETF富国",  "tier": "longdur", "mode": "both"},
@@ -208,7 +213,7 @@ try:
 except Exception:                  # 套利模块故障不阻断既有提醒
     _arb = None
 
-# 🔴 极端波动提醒（2026-11-23 扩容：覆盖债券 B + 现金 C 两个市场全部标的；2026-12-18 起 22 只）
+# 🔴 极端波动提醒（2026-11-23 扩容：覆盖债券 B + 现金 C 两个市场全部标的；2026-12-29 起 23 只）
 #   当日实时波动 = |实时估值(iopv) ÷ 前一日净值(nav) − 1|
 #   阈值 = 当年日净值波动的 **第 99 百分位**（p99）
 #   触发 = 当日波动 > p99 阈值
@@ -227,7 +232,7 @@ except Exception:                  # 套利模块故障不阻断既有提醒
 #     今日实测：p99 口径下 16 只可算标的中只触发 2 只（159600/551900），符合预期。
 EXT_VOL_PCTL = 0.99           # 用历史第 99 百分位当触发阈值
 EXT_VOL_MIN_SAMPLES = 60      # 少于 60 个交易日的净值不算基准（新股/新债）
-EXT_VOL_CODES = None          # None = 自动取 CTRL_WATCH 全部标的（22 只）
+EXT_VOL_CODES = None          # None = 自动取 CTRL_WATCH 全部标的（23 只）
 _EXT_STATE = {}               # {code: 当日已提醒标记 'YYYY-MM-DD'}（同日去重）
 _BASELINE_CACHE = {}          # {code: (date_str, p99_pct, p99_bp)}（按自然日缓存）
 
@@ -603,7 +608,7 @@ def _year_baseline(code):
 
 
 def _ext_codes():
-    """极端波动监控标的：默认取 CTRL_WATCH 全部（债券 B + 现金 C 共 22 只）。"""
+    """极端波动监控标的：默认取 CTRL_WATCH 全部（债券 B + 现金 C 共 23 只）。"""
     if EXT_VOL_CODES:
         return sorted(EXT_VOL_CODES)
     return sorted(CTRL_WATCH)
